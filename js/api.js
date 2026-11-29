@@ -20,7 +20,9 @@ const SEND = {
     COURSE_CHANGE: "course.change", // data: { course: "course1" }   host only
     GAME_START:    "game.start",    // data: {}                       host only
     BALL_UPDATE:   "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
-    USER_LEAVE:    "user.leave",    // data: {}                       host is refused
+                                    //   position = where the ball STOPS
+                                    //   velocity = the shot's START velocity (so others can replay it)
+    USER_LEAVE:    "user.leave",    // data: {}   host leaving deletes the room
 };
 
 // Events the SERVER sends back (backend: internal/ws/events.go).
@@ -36,6 +38,7 @@ const RECEIVE = {
     GAME_STARTED:   "game.started",
     BALL_MOVED:     "ball.moved",
     NEXT_MAP:       "map.next",
+    ROOM_REMOVED:   "room.removed",  // the host left, so the room was deleted
     ERROR:          "error",         // raised by this file for any error text
     CLOSED:         "closed",        // raised by this file when the socket closes
 };
@@ -58,18 +61,19 @@ class GameSocket {
             try {
                 parsed = JSON.parse(msg.data);
             } catch {
-                // The backend also sends some errors as plain text
-                // (see internal/ws/client.go readPump), e.g. "you're not host".
+                // A few errors still arrive as plain text,
+                // e.g. "invalid message format".
                 this.emit(RECEIVE.ERROR, msg.data);
                 return;
             }
-            // The JSON "error" event carries an empty object, so the useful
-            // text arrives in the plain-text message right after it. Skip it.
+            // Errors from a handler arrive as { event: "error", data: "not enough users" }.
             if (parsed.event === "error") {
-                this.emit(RECEIVE.ERROR, typeof parsed.data === "string" 
+                this.emit(RECEIVE.ERROR, typeof parsed.data === "string"
                     ? parsed.data : JSON.stringify(parsed.data));
                 return;
             }
+            // Every other event goes to whoever called socket.on(event, ...).
+            this.emit(parsed.event, parsed.data);
         };
 
         // A browser cannot read the HTTP status of a failed upgrade, so a

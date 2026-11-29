@@ -61,7 +61,7 @@
         </button>
         <div class="game-card">
             <div class="GameStat">
-                <label class="GameStatLabel">Player turn: <span id="turn-label">-</span></label>
+                <label class="GameStatLabel">In the hole: <span id="holed-label">0 / 0</span></label>
                 <br>
                 <label class="GameStatLabel">Hole: <span id="hole-label">1</span></label>
                 <br>
@@ -79,27 +79,24 @@
 
             <p id="game-status" class="room-status"></p>
 
-            <canvas id="course-board" width="600" height="320"
+            <!-- 450 x 600: the same 3:4 shape as Connor's hole images -->
+            <canvas id="course-board" width="450" height="600"
                 aria-label="Golf course"></canvas>
-            <form id="shot-form">
-                <label>
-                    Angle
-                    <input name="angle" type="number" min="0" max="359" value="0" required>
-                </label>
-                <label>
-                    Power
-                    <input name="power" type="number" min="1" max="100" value="40" required>
-                </label>
-                <button type="submit" id="hit-button">Hit</button>
-            </form>
+            <!-- UC5: drag on the course to shoot (see game.js) -->
+            <p id="shot-hint" class="shot-hint"></p>
             <div id="game-results" hidden>
                 <h2>Results</h2>
                 <p id="winner-label"></p>
+                <ol id="podium"></ol>
             </div>
         </div>
     </div>
 
+    <!-- Order matters: each file uses the ones above it. -->
     <script src="js/api.js"></script>
+    <script src="js/holeData.js"></script>
+    <script src="js/courses.js"></script>
+    <script src="js/physics.js"></script>
     <script src="js/room.js"></script>
     <script src="js/game.js"></script>
 </body>
