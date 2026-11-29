@@ -133,6 +133,8 @@ socket.on(RECEIVE.GAME_ENDED, data => {
     }
 });
 
+
+
 // UC9 — Leave Game: apply the updated room and select a new turn if the
 // departing player had the turn.
 socket.on(RECEIVE.USER_LEFT, data => {
@@ -143,6 +145,8 @@ socket.on(RECEIVE.USER_LEFT, data => {
     finishDrawing();
 });
 
+
+
 // While in the game, errors go to the game's status line (the room's
 // status line is hidden).
 socket.on(RECEIVE.ERROR, text => inGame && showGameStatus(text, true));
@@ -152,6 +156,10 @@ socket.on(RECEIVE.CLOSED, () =>
 );
 
 // page -> server 
+
+
+
+
 
 // UC9 — Leave Game: use leaveRoom(), the same shared cleanup used by UC8's
 // room button, then return to the main menu.
