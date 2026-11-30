@@ -23,6 +23,7 @@ const board = document.getElementById("course-board");
 const ctx = board.getContext("2d");
 const shotForm = document.getElementById("shot-form");
 const hitButton = document.getElementById("hit-button");
+const nextHoleButton = document.getElementById("next-hole-button");
 const results = document.getElementById("game-results");
 const winnerLabel = document.getElementById("winner-label");
 
@@ -32,11 +33,17 @@ const TOTAL_HOLES = 3;
 // Course coordinates use the canvas's 600-by-320 internal drawing size.
 const CUP = { x: 560, y: 160, radius: 13 };
 const DEFAULT_START = { x: 60, y: 160 };
+const DRAG_MAX = 160;
+const DRAG_MIN = 8;
+const BALL_PICKUP_RADIUS = 18;
 
 let inGame = false;
 let currentHole = 1;
 let turnPlayer = null;     // whose turn it is (worked out here, see nextTurn)
 let animationFrame;
+let drag = null;
+let waitingForShot = false;
+let waitingForNextHole = false;
 let courseFinished = false;
 let pendingFinish = false; // finish results only after an in-progress final shot animation
 const holeScores = {};     // username -> strokes for each FINISHED hole
@@ -48,6 +55,9 @@ function showGameView() {
     // continue drawing after this new game becomes visible.
     courseFinished = false;
     pendingFinish = false;
+    waitingForShot = false;
+    waitingForNextHole = false;
+    drag = null;
     if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
     animationFrame = undefined;
     roomView.hidden = true;
@@ -75,6 +85,7 @@ function updateGame(data) {
     if (courseFinished) return;
     // BALL_MOVED carries the updated room snapshot plus the shot path and
     // moving player's name, so update scores/turn before animating that path.
+    if (data.player === username) waitingForShot = false;
     room = data;
     turnPlayer = nextTurn(room, turnPlayer); // UC5 postcondition 4
     renderGame();
@@ -93,20 +104,48 @@ function updateGame(data) {
     }
 }
 
-// UC6 — Move to Next Hole: after every ball is in, record this hole's scores
-// and either advance the hole and choose a new turn or finish the course.
-socket.on(RECEIVE.NEXT_MAP, data => {
-    if (courseFinished) return;
+// UC6 — Move to Next Hole: only the host requests advancement after every
+// player's ball is in and all shot animations have finished.
+function canAdvanceHole() {
+    const players = Object.values(room?.users || {});
 
-    // NEXT_MAP arrives after the server resets current_map_strokes. Subtract
-    // the already-recorded hole scores from total_strokes to recover the
-    // score for the hole that just ended.
-    Object.entries(data.users).forEach(([name, user]) => {
-        const scores = (holeScores[name] ||= []);
-        const earlier = scores.reduce((sum, s) => sum + s, 0);
-        scores.push(user.total_strokes - earlier);
+    return (
+        inGame &&
+        isHost &&
+        !courseFinished &&
+        !waitingForNextHole &&
+        animationFrame === undefined &&
+        players.length > 0 &&
+        players.every(player => player.in_hole) &&
+        turnPlayer === null &&
+        currentHole < TOTAL_HOLES
+    );
+}
+
+nextHoleButton.addEventListener("click", () => {
+    if (!canAdvanceHole()) return;
+
+    waitingForNextHole = true;
+    updateButtons();
+    socket.send(SEND.NEXT_MAP);
+});
+
+// Save completed-hole scores from the last room snapshot before adopting the
+// server's reset state for the next hole.
+socket.on(RECEIVE.NEXT_MAP, data => {
+    if (!inGame || courseFinished) return;
+
+    Object.entries(room?.users || {}).forEach(([name, player]) => {
+        (holeScores[name] ||= []).push(player.current_map_strokes);
     });
     room = data;
+    waitingForNextHole = false;
+    waitingForShot = false;
+
+    if (animationFrame !== undefined) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = undefined;
+    }
 
     if (currentHole === TOTAL_HOLES) {
         finishCourse();
@@ -116,7 +155,7 @@ socket.on(RECEIVE.NEXT_MAP, data => {
     currentHole += 1;
     turnPlayer = nextTurn(room, null);
     renderGame();
-    finishDrawing();
+    drawCourse();
 });
 
 // UC7 — Show Final Results: use the final room snapshot and wait for an
@@ -149,7 +188,13 @@ socket.on(RECEIVE.USER_LEFT, data => {
 
 // While in the game, errors go to the game's status line (the room's
 // status line is hidden).
-socket.on(RECEIVE.ERROR, text => inGame && showGameStatus(text, true));
+socket.on(RECEIVE.ERROR, text => {
+    if (!inGame) return;
+    waitingForShot = false;
+    waitingForNextHole = false;
+    showGameStatus(text, true);
+    updateButtons();
+});
 socket.on(RECEIVE.CLOSED, () =>
     inGame && !courseFinished && !leaving &&
     showGameStatus("Lost connection to the server.", true)
@@ -171,16 +216,136 @@ shotForm.addEventListener("submit", e => {
     e.preventDefault();
     if (hitButton.disabled) return;
 
-    // The form uses degrees for readability; the physics calculation uses
-    // radians and a numeric power value.
-    const angle = shotForm.elements.angle.valueAsNumber * Math.PI / 180;
+    const angle = shotForm.elements.angle.valueAsNumber;
     const power = shotForm.elements.power.valueAsNumber;
-    if (!Number.isFinite(angle) || !Number.isFinite(power)) {
-        showGameStatus("Enter a valid angle and power.", true);
+    hitBall(angle, power);
+});
+
+function hitBall(angle, power) {
+    if (turnPlayer !== username) {
+        showGameStatus("Wait for your turn before shooting.", true);
+        return false;
+    }
+
+    if (
+        !Number.isFinite(angle) ||
+        angle < 0 ||
+        angle > 360 ||
+        !Number.isFinite(power) ||
+        power < 1 ||
+        power > 100
+    ) {
+        showGameStatus("Angle must be 0–360 and power must be 1–100.", true);
+        return false;
+    }
+
+    if (socket.ws.readyState !== WebSocket.OPEN) {
+        showGameStatus("Not connected to the game server.", true);
+        return false;
+    }
+
+    if (waitingForShot) return false;
+
+    waitingForShot = true;
+    showGameStatus("");
+    updateButtons();
+    sendBallUpdate(computeShot(
+        room.users[username],
+        angle * Math.PI / 180,
+        power
+    ));
+    return true;
+}
+
+function getBallPosition(name) {
+    const user = room.users[name];
+    return {
+        x: user.next_position_x ?? DEFAULT_START.x,
+        y: user.next_position_y ?? DEFAULT_START.y,
+    };
+}
+
+function canvasPoint(event) {
+    const rect = board.getBoundingClientRect();
+    return {
+        x: (event.clientX - rect.left) * board.width / rect.width,
+        y: (event.clientY - rect.top) * board.height / rect.height,
+    };
+}
+
+function dragShot(point) {
+    const ball = getBallPosition(username);
+    const dx = ball.x - point.x;
+    const dy = ball.y - point.y;
+    const distance = Math.hypot(dx, dy);
+
+    return {
+        distance,
+        angle: (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360,
+        power: Math.min(100, Math.max(1, Math.round(distance / DRAG_MAX * 100))),
+    };
+}
+
+board.addEventListener("pointerdown", event => {
+    if (
+        !event.isPrimary ||
+        event.button !== 0 ||
+        courseFinished ||
+        animationFrame !== undefined ||
+        waitingForShot ||
+        turnPlayer !== username ||
+        !room.users[username] ||
+        room.users[username].in_hole
+    ) return;
+
+    const point = canvasPoint(event);
+    const ball = getBallPosition(username);
+    if (Math.hypot(point.x - ball.x, point.y - ball.y) > BALL_PICKUP_RADIUS) {
         return;
     }
-    showGameStatus("");
-    sendBallUpdate(computeShot(room.users[username], angle, power));
+
+    drag = { id: event.pointerId };
+    board.setPointerCapture(event.pointerId);
+    event.preventDefault();
+});
+
+board.addEventListener("pointermove", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+
+    const point = canvasPoint(event);
+    const ball = getBallPosition(username);
+    drawCourse();
+    ctx.beginPath();
+    ctx.moveTo(ball.x, ball.y);
+    ctx.lineTo(point.x, point.y);
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+});
+
+board.addEventListener("pointerup", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+
+    drag = null;
+    if (board.hasPointerCapture(event.pointerId)) {
+        board.releasePointerCapture(event.pointerId);
+    }
+    drawCourse();
+
+    if (!room.users[username]) return;
+    const shot = dragShot(canvasPoint(event));
+    if (shot.distance < DRAG_MIN) {
+        showGameStatus("Drag a little farther to hit the ball.");
+        return;
+    }
+
+    hitBall(shot.angle, shot.power);
+});
+
+board.addEventListener("pointercancel", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    drag = null;
+    drawCourse();
 });
 
 function computeShot(user, angle, power) {
@@ -231,10 +396,6 @@ function computeShot(user, angle, power) {
 }
 
 function sendBallUpdate(shot) {
-    if (turnPlayer !== username) {
-        showGameStatus(`It's ${turnPlayer}'s turn.`, true);
-        return;
-    }
     socket.send(SEND.BALL_UPDATE, {
         position_x: shot.position_x,
         position_y: shot.position_y,
@@ -346,7 +507,10 @@ function updateButtons() {
     // Only the active player can shoot, and no new shot can start during the
     // animation or after the course has ended.
     hitButton.disabled =
-        courseFinished || animationFrame !== undefined || turnPlayer !== username;
+        courseFinished || animationFrame !== undefined ||
+        waitingForShot || turnPlayer !== username;
+    nextHoleButton.hidden = !isHost;
+    nextHoleButton.disabled = !canAdvanceHole();
 }
 
 function finishCourse() {
