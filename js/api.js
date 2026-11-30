@@ -18,9 +18,9 @@ const API_BASE = "ws://localhost:8080/api";
 // Events the BROWSER sends (backend: internal/ws/router.go)
 const SEND = {
     COURSE_CHANGE: "course.change", // data: { course: "course1" }   host only
-    GAME_START:    "game.start",    // data: {}                       host only
-    BALL_UPDATE:   "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
-    USER_LEAVE:    "user.leave",    // data: {}                       host is refused
+    GAME_START: "game.start",    // data: {}                       host only
+    BALL_UPDATE: "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
+    USER_LEAVE: "user.leave",    // data: {}                       host is refused
 };
 
 // Events the SERVER sends back (backend: internal/ws/events.go).
@@ -29,15 +29,18 @@ const SEND = {
 //     users: { "<username>": { next_position_x, next_position_y,
 //              velocity_x, velocity_y, in_hole,
 //              current_map_strokes, total_strokes } } }
+// `ball.moved` also includes the moving player and shot path; `game.ended`
+// includes the final `winners` list.
 const RECEIVE = {
-    USER_JOINED:    "user.joined",
-    USER_LEFT:      "user.leaved",   // spelled this way in the backend
+    USER_JOINED: "user.joined",
+    USER_LEFT: "user.leaved",   // spelled this way in the backend
     COURSE_CHANGED: "course.changed",
-    GAME_STARTED:   "game.started",
-    BALL_MOVED:     "ball.moved",
-    NEXT_MAP:       "map.next",
-    ERROR:          "error",         // raised by this file for any error text
-    CLOSED:         "closed",        // raised by this file when the socket closes
+    GAME_STARTED: "game.started",
+    GAME_ENDED: "game.ended",
+    BALL_MOVED: "ball.moved",
+    NEXT_MAP: "map.next",
+    ERROR: "error",         // raised by this file for any error text
+    CLOSED: "closed",        // raised by this file when the socket closes
 };
 
 // A small wrapper around the browser WebSocket so pages can write

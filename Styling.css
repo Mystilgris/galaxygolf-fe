@@ -166,6 +166,38 @@ button:hover {
     font-weight: 600;
 }
 
+#course-board {
+    display: block;
+    max-width: 90%;
+    height: auto;
+    margin: 16px auto;
+    border: 2px solid white;
+    border-radius: 8px;
+}
+
+#shot-form {
+    display: flex;
+    justify-content: center;
+    align-items: end;
+    gap: 12px;
+    margin: 12px;
+}
+
+#shot-form label {
+    display: grid;
+    gap: 4px;
+}
+
+#shot-form input {
+    width: 90px;
+    padding: 8px;
+    font-size: 16px;
+}
+
+#shot-form button {
+    padding: 10px 24px;
+}
+
 .leave-button {
     max-height: 6vh;
     align-self: last baseline;
