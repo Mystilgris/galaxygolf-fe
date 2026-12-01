@@ -36,6 +36,7 @@ const RECEIVE = {
     USER_LEFT:      "user.leaved",   // spelled this way in the backend
     COURSE_CHANGED: "course.changed",
     GAME_STARTED:   "game.started",
+    GAME_ENDED:     "game.ended",    // planned; the backend doesn't send it yet
     BALL_MOVED:     "ball.moved",
     NEXT_MAP:       "map.next",
     ROOM_REMOVED:   "room.removed",  // the host left, so the room was deleted
