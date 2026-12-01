@@ -18,9 +18,11 @@ const API_BASE = "ws://localhost:8080/api";
 // Events the BROWSER sends (backend: internal/ws/router.go)
 const SEND = {
     COURSE_CHANGE: "course.change", // data: { course: "course1" }   host only
-    GAME_START: "game.start",    // data: {}                       host only
-    BALL_UPDATE: "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
-    USER_LEAVE: "user.leave",    // data: {}                       host is refused
+    GAME_START:    "game.start",    // data: {}                       host only
+    BALL_UPDATE:   "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
+                                    //   position = where the ball STOPS
+                                    //   velocity = the shot's START velocity (so others can replay it)
+    USER_LEAVE:    "user.leave",    // data: {}   host leaving deletes the room
 };
 
 // Events the SERVER sends back (backend: internal/ws/events.go).
@@ -29,18 +31,17 @@ const SEND = {
 //     users: { "<username>": { next_position_x, next_position_y,
 //              velocity_x, velocity_y, in_hole,
 //              current_map_strokes, total_strokes } } }
-// `ball.moved` also includes the moving player and shot path; `game.ended`
-// includes the final `winners` list.
 const RECEIVE = {
-    USER_JOINED: "user.joined",
-    USER_LEFT: "user.leaved",   // spelled this way in the backend
+    USER_JOINED:    "user.joined",
+    USER_LEFT:      "user.leaved",   // spelled this way in the backend
     COURSE_CHANGED: "course.changed",
-    GAME_STARTED: "game.started",
-    GAME_ENDED: "game.ended",
-    BALL_MOVED: "ball.moved",
-    NEXT_MAP: "map.next",
-    ERROR: "error",         // raised by this file for any error text
-    CLOSED: "closed",        // raised by this file when the socket closes
+    GAME_STARTED:   "game.started",
+    GAME_ENDED:     "game.ended",    // planned; the backend doesn't send it yet
+    BALL_MOVED:     "ball.moved",
+    NEXT_MAP:       "map.next",
+    ROOM_REMOVED:   "room.removed",  // the host left, so the room was deleted
+    ERROR:          "error",         // raised by this file for any error text
+    CLOSED:         "closed",        // raised by this file when the socket closes
 };
 
 // A small wrapper around the browser WebSocket so pages can write
@@ -61,14 +62,18 @@ class GameSocket {
             try {
                 parsed = JSON.parse(msg.data);
             } catch {
-                // The backend also sends some errors as plain text
-                // (see internal/ws/client.go readPump), e.g. "you're not host".
+                // A few errors still arrive as plain text,
+                // e.g. "invalid message format".
                 this.emit(RECEIVE.ERROR, msg.data);
                 return;
             }
-            // The JSON "error" event carries an empty object, so the useful
-            // text arrives in the plain-text message right after it. Skip it.
-            if (parsed.event === "error") return;
+            // Errors from a handler arrive as { event: "error", data: "not enough users" }.
+            if (parsed.event === "error") {
+                this.emit(RECEIVE.ERROR, typeof parsed.data === "string"
+                    ? parsed.data : JSON.stringify(parsed.data));
+                return;
+            }
+            // Every other event goes to whoever called socket.on(event, ...).
             this.emit(parsed.event, parsed.data);
         };
 

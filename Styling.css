@@ -271,3 +271,26 @@ button:hover {
 [hidden] {
     display: none !important;
 }
+/* UC5: drag-to-shoot course (450 x 600, the shape of Connor's hole images) */
+#course-board {
+    display: block;
+    max-height: 75vh;  /* fit on screen; game.js scales mouse positions */
+    width: auto;
+    max-width: 100%;
+    margin: 10px auto;
+    border-radius: 8px;
+    cursor: crosshair;
+    touch-action: none; /* let a finger drag aim instead of scrolling */
+}
+
+.shot-hint {
+    min-height: 1.2em;
+    text-align: center;
+    color: rgba(200, 240, 0, 0.832);
+}
+
+/* UC7: top-3 results */
+#podium {
+    font-size: 18px;
+    line-height: 1.8;
+}
