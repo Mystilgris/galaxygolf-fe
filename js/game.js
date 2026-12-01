@@ -32,7 +32,7 @@ const winnerLabel = document.getElementById("winner-label");
 const TOTAL_HOLES = 3;
 // Course coordinates use the canvas's 600-by-320 internal drawing size.
 const CUP = { x: 560, y: 160, radius: 13 };
-const DEFAULT_START = { x: 60, y: 160 };
+const DEFAULT_START = { x: 0, y: 0 };
 const DRAG_MAX = 160;
 const DRAG_MIN = 8;
 const BALL_PICKUP_RADIUS = 18;

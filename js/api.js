@@ -20,6 +20,7 @@ const SEND = {
     COURSE_CHANGE: "course.change", // data: { course: "course1" }   host only
     GAME_START: "game.start",    // data: {}                       host only
     BALL_UPDATE: "ball.update",   // data: { position_x, position_y, velocity_x, velocity_y, in_hole }
+    NEXT_MAP: "map.next",         // data: {}                       host only
     USER_LEAVE: "user.leave",    // data: {}                       host is refused
 };
 
