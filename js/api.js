@@ -73,6 +73,18 @@ class GameSocket {
                     ? parsed.data : JSON.stringify(parsed.data));
                 return;
             }
+            // BACKEND BUG WORKAROUND (galaxygolf-be internal/repo/room.go,
+            // RemoveUser): it returns "room removed = true" for EVERY player who
+            // leaves, not just the host, so the server sends "room.removed" when
+            // a normal player leaves. A real removal carries an empty room
+            // (room_code 0, because the room was deleted); a normal leave still
+            // carries the room with the remaining players. Treat that one as
+            // "user.leaved" so nobody else gets sent home.
+            if (parsed.event === RECEIVE.ROOM_REMOVED &&
+                parsed.data && parsed.data.room_code) {
+                this.emit(RECEIVE.USER_LEFT, parsed.data);
+                return;
+            }
             // Every other event goes to whoever called socket.on(event, ...).
             this.emit(parsed.event, parsed.data);
         };
