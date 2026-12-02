@@ -1,278 +1,397 @@
-// game.js — Game view inside Room.html (groundwork for UC5-UC9).
-// Loaded after api.js and room.js, and uses what they set up:
-//   socket   – the ONE WebSocket opened in room.js
-//   room     – the latest room snapshot (both files keep it up to date)
-//   username – this player's name
-//   roomView – the room section, hidden when the game starts
-//   leaveRoom() – shared leave logic: UC8 leaves the room; UC9 leaves the game
+// game.js — Game view inside Room.html: UC5 Hit Golf Ball, UC6 Next Hole,
+// UC7 Finish Course, UC9 Leave Game.
+// Loaded after api.js, courses.js, physics.js and room.js, and uses:
+//   socket, room, username, roomView, leaveRoom()  (room.js)
+//   holesFor(), SHOW_FAIRWAY, MASK_*                (courses.js, holeData.js)
+//   launchVelocity(), simulateShot(), BALL_RADIUS   (physics.js)
 //
-// WHY the game is on the same page as the room:
-//   Going to another page would close the socket, and the backend keeps the
-//   username in the room, so that player could never get back in (409).
-//   Staying on one page keeps the connection, and the room's data (course,
-//   players, scores) with it, for the whole game.
+// Sprint III changes:
+//   - ASYNC play: no turns. Anyone whose ball isn't in the hole can shoot at
+//     any time, so every "turn" reference is gone.
+//   - Drag to shoot: pull back from anywhere on the board and let go. The
+//     arrow shows the direction, and its length shows the power.
+//   - The shot animation is rebuilt from the server's data (the old code
+//     waited for `data.path`, which the server never sends).
+//   - UC6 (use case doc v1.3): when every ball is in, the board stops and
+//     the HOST clicks "Next Hole" to move everyone on. The last hole goes
+//     straight to the results instead (UC7: the System is the actor there).
+//   - A top-3 results list (UC7).
 
-const gameView = document.getElementById("game-view");
-const turnLabel = document.getElementById("turn-label");
-const holeLabel = document.getElementById("hole-label");
-const scoreHead = document.getElementById("score-head");
-const scoreBody = document.getElementById("score-body");
+const gameView     = document.getElementById("game-view");
+const holeLabel    = document.getElementById("hole-label");
+const holedLabel   = document.getElementById("holed-label");
+const scoreHead    = document.getElementById("score-head");
+const scoreBody    = document.getElementById("score-body");
 const gameStatusEl = document.getElementById("game-status");
 const gameLeaveBtn = document.getElementById("game-leave-button");
-const board = document.getElementById("course-board");
-const ctx = board.getContext("2d");
-const shotForm = document.getElementById("shot-form");
-const hitButton = document.getElementById("hit-button");
-const results = document.getElementById("game-results");
-const winnerLabel = document.getElementById("winner-label");
+const board        = document.getElementById("course-board");
+const ctx          = board.getContext("2d");
+const shotHint     = document.getElementById("shot-hint");
+const results      = document.getElementById("game-results");
+const winnerLabel  = document.getElementById("winner-label");
+const podiumEl     = document.getElementById("podium");
+const nextHoleBtn  = document.getElementById("next-hole-button");
 
-// The backend doesn't provide the course hole count yet, so the client uses
-// the current three-hole course definition until that data is available.
-const TOTAL_HOLES = 3;
-// Course coordinates use the canvas's 600-by-320 internal drawing size.
-const CUP = { x: 560, y: 160, radius: 13 };
-const DEFAULT_START = { x: 60, y: 160 };
+const MAX_DRAG_PX   = 150;   // dragging this far (canvas px) = 100% power
+const MIN_POWER     = 3;     // a shorter drag counts as a click, not a shot
+const FINISH_PAUSE_MS = 2500; // UC7: show the last hole complete, then results
+const FRAME_MS      = 1000 / 60;
 
 let inGame = false;
-let currentHole = 1;
-let turnPlayer = null;     // whose turn it is (worked out here, see nextTurn)
-let animationFrame;
 let courseFinished = false;
-let pendingFinish = false; // finish results only after an in-progress final shot animation
-const holeScores = {};     // username -> strokes for each FINISHED hole
+let holes = [];              // this course's holes (courses.js)
+let currentHole = 1;         // 1-based, for display
+const holeScores = {};       // username -> strokes for each FINISHED hole
+
+let moving = {};             // username -> { path, startTime } while animating
+let animationFrame;          // id of the running animation loop
+let myShotPending = false;   // sent a shot, waiting for the server's reply
+let holePaused = false;      // UC6: everyone is in, showing "Hole complete"
+let frozenRoom = null;       // the board as it was when the hole ended
+let nextHoleRequested = false; // UC6: host clicked Next Hole, waiting for the server
+let aim = null;              // { start, current } in canvas px while dragging
+
+const holeImages = {};       // image path -> Image (loaded once)
 
 // Called by room.js when the server sends "game.started" (UC2 step 2.3).
 function showGameView() {
     inGame = true;
-    // Reset any previous game state and cancel a frame that could otherwise
-    // continue drawing after this new game becomes visible.
     courseFinished = false;
-    pendingFinish = false;
-    if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
-    animationFrame = undefined;
+    holePaused = false;
+    frozenRoom = null;
+    nextHoleRequested = false;
+    myShotPending = false;
+    moving = {};
+    aim = null;
+
+    holes = holesFor(room.course.id);   // UC2: the chosen course's holes
+    holes.forEach(h => loadImage(h.image));
+    currentHole = 1;
+    Object.keys(room.users).forEach(name => (holeScores[name] = []));
+
     roomView.hidden = true;
     gameView.hidden = false;
     board.hidden = false;
-    shotForm.hidden = false;
+    shotHint.hidden = false;
     results.hidden = true;
     gameLeaveBtn.textContent = "Leave";
-    winnerLabel.textContent = "";
-
-    currentHole = 1;
-    Object.keys(room.users).forEach(name => (holeScores[name] = []));
-    turnPlayer = nextTurn(room, null);   // UC2 postcondition 4: first turn
     renderGame();
-    finishDrawing();
+    draw();
 }
 
-// server -> page 
+// ---------- server -> page ----------
 
-// UC5 — Hit Golf Ball: use the updated room and server shot path to refresh
-// scores, calculate the next turn, and animate the moving player's ball.
-socket.on(RECEIVE.BALL_MOVED, updateGame);
-
-function updateGame(data) {
-    if (courseFinished) return;
-    // BALL_MOVED carries the updated room snapshot plus the shot path and
-    // moving player's name, so update scores/turn before animating that path.
+// UC5: someone hit their ball. Work out who from the stroke counts, then
+// replay their shot from where their ball was.
+socket.on(RECEIVE.BALL_MOVED, data => {
+    if (!inGame || courseFinished) return;
+    const before = room;
     room = data;
-    turnPlayer = nextTurn(room, turnPlayer); // UC5 postcondition 4
+    shooters(before, data).forEach(name =>
+        startAnimation(name, replayShot(before.users[name], data.users[name]))
+    );
     renderGame();
+});
 
-    // The last shot may put every player in the hole. Defer the results until
-    // its path has finished animating; finishDrawing completes that transition.
-    if (currentHole === TOTAL_HOLES &&
-        Object.values(room.users).every(user => user.in_hole)) {
-        pendingFinish = true;
-    }
-
-    if (data.path !== undefined) {
-        animateShot({ player: data.player, path: data.path });
-    } else {
-        finishDrawing();
-    }
-}
-
-// UC6 — Move to Next Hole: after every ball is in, record this hole's scores
-// and either advance the hole and choose a new turn or finish the course.
+// UC6: the last ball went in. The server has ALREADY reset everyone to the
+// next hole, so animate that last shot on the old board, pause, then move on.
 socket.on(RECEIVE.NEXT_MAP, data => {
-    if (courseFinished) return;
+    if (!inGame || courseFinished) return;
+    const before = room;
+    room = data;
 
-    // NEXT_MAP arrives after the server resets current_map_strokes. Subtract
-    // the already-recorded hole scores from total_strokes to recover the
-    // score for the hole that just ended.
+    // The finished hole's score = total strokes minus earlier holes, because
+    // the server has already set current_map_strokes back to 0.
     Object.entries(data.users).forEach(([name, user]) => {
         const scores = (holeScores[name] ||= []);
         const earlier = scores.reduce((sum, s) => sum + s, 0);
         scores.push(user.total_strokes - earlier);
     });
-    room = data;
 
-    if (currentHole === TOTAL_HOLES) {
-        finishCourse();
-        return;
-    }
-
-    currentHole += 1;
-    turnPlayer = nextTurn(room, null);
+    holePaused = true;
+    frozenRoom = structuredClone(before);
+    shooters(before, data).forEach(name => {
+        // The server also cleared this shot's velocity, so the exact path
+        // can't be replayed. Roll the ball straight into the cup instead.
+        const start = ballPosition(before.users[name]);
+        startAnimation(name, straightPath(start, hole().cup), () => {
+            frozenRoom.users[name].in_hole = true;
+        });
+    });
+    showGameStatus(`Hole ${currentHole} complete!`);
     renderGame();
-    finishDrawing();
-});
-
-// UC7 — Show Final Results: use the final room snapshot and wait for an
-// in-progress final-shot animation before showing the scorecard and winners.
-socket.on(RECEIVE.GAME_ENDED, data => {
-    room = data;
-    pendingFinish = true;
-    // If the final shot is still moving, its animation will call
-    // finishDrawing; otherwise results can be shown immediately.
-    if (animationFrame === undefined) {
-        finishCourse();
+    if (currentHole >= holes.length) {
+        // UC7: the final hole is done, so the System shows the results.
+        whenStill(() => setTimeout(finishCourse, FINISH_PAUSE_MS));
     } else {
-        renderGame();
+        // UC6 step 1: wait for the host's Next Hole click.
+        whenStill(renderGame);
     }
 });
 
-
-
-// UC9 — Leave Game: apply the updated room and select a new turn if the
-// departing player had the turn.
-socket.on(RECEIVE.USER_LEFT, data => {
-    if (!inGame) return; // room.js already handles this before the game
-    room = data;
-    if (!(turnPlayer in room.users)) turnPlayer = nextTurn(room, null);
+// UC6 step 1: the host clicks Next Hole.
+//
+// The backend has no "next hole" event yet (map.next is commented out in
+// galaxygolf-be internal/ws/router.go), so the click has to reach the other
+// players another way. The host re-sends the course the room already has:
+// the server accepts it from the host only, changes nothing, and broadcasts
+// "course.changed" to everyone, which is the signal to move on. Once Gino
+// adds a real event, only requestNextHole() and the listener below change.
+nextHoleBtn.addEventListener("click", () => {
+    if (!isHost || !holePaused || courseFinished) return;
+    nextHoleRequested = true; // one click = one hole
     renderGame();
-    finishDrawing();
+    requestNextHole();
 });
 
+function requestNextHole() {
+    socket.send(SEND.COURSE_CHANGE, { course: room.course.id });
+}
 
+// UC6 step 2: every player (host included) moves to the next hole.
+socket.on(RECEIVE.COURSE_CHANGED, data => {
+    if (!inGame || courseFinished || !holePaused) return;
+    room = data;
+    whenStill(nextHoleOrFinish);
+});
+
+// UC9: another player left the game. Drop them from the board and scorecard.
+socket.on(RECEIVE.USER_LEFT, data => {
+    if (!inGame) return; // room.js handles this before the game starts
+    room = data;
+    Object.keys(moving).forEach(name => {
+        if (!(name in room.users)) delete moving[name];
+    });
+    renderGame();
+    draw();
+});
 
 // While in the game, errors go to the game's status line (the room's
 // status line is hidden).
-socket.on(RECEIVE.ERROR, text => inGame && showGameStatus(text, true));
+socket.on(RECEIVE.ERROR, text => {
+    if (!inGame) return;
+    myShotPending = false;
+    showGameStatus(text, true);
+});
 socket.on(RECEIVE.CLOSED, () =>
     inGame && !courseFinished && !leaving &&
     showGameStatus("Lost connection to the server.", true)
 );
 
-// page -> server 
+// ---------- page -> server ----------
 
+gameLeaveBtn.addEventListener("click", leaveRoom); // UC9 Leave Game
 
-
-
-
-// UC9 — Leave Game: use leaveRoom(), the same shared cleanup used by UC8's
-// room button, then return to the main menu.
-gameLeaveBtn.addEventListener("click", leaveRoom);
-
-// UC5 — Hit Golf Ball: validate the player's angle and power, calculate a
-// shot update, and send it to the server.
-shotForm.addEventListener("submit", e => {
-    e.preventDefault();
-    if (hitButton.disabled) return;
-
-    // The form uses degrees for readability; the physics calculation uses
-    // radians and a numeric power value.
-    const angle = shotForm.elements.angle.valueAsNumber * Math.PI / 180;
-    const power = shotForm.elements.power.valueAsNumber;
-    if (!Number.isFinite(angle) || !Number.isFinite(power)) {
-        showGameStatus("Enter a valid angle and power.", true);
-        return;
-    }
-    showGameStatus("");
-    sendBallUpdate(computeShot(room.users[username], angle, power));
+// UC5 Hit Golf Ball, by dragging. Pointer events cover mouse, touch and pen.
+board.addEventListener("pointerdown", e => {
+    if (!canShoot()) return;
+    board.setPointerCapture(e.pointerId); // keep tracking outside the canvas
+    const p = toCanvas(e);
+    aim = { start: p, current: p };
 });
 
-function computeShot(user, angle, power) {
-    // Continue from the server's last position, or use the tee position for a
-    // player who has not moved yet. The server remains authoritative on result.
-    let x = user.next_position_x ?? DEFAULT_START.x;
-    let y = user.next_position_y ?? DEFAULT_START.y;
-    let vx = Math.cos(angle) * power * 0.2;
-    let vy = Math.sin(angle) * power * 0.2;
-    let inHole = false;
+board.addEventListener("pointermove", e => {
+    if (!aim) return;
+    aim.current = toCanvas(e);
+    draw();
+});
 
-    // Approximate the shot locally so the submitted update contains its final
-    // position and velocity. Friction slows it each step; the iteration and
-    // speed limits keep the simulation bounded.
-    for (let i = 0; i < 300 && Math.hypot(vx, vy) > 0.05; i++) {
-        x += vx;
-        y += vy;
-        vx *= 0.97;
-        vy *= 0.97;
-        // The course edges act as walls; clamp the position after each bounce
-        // so the ball stays inside the canvas.
-        if (x < 7 || x > board.width - 7) {
-            vx = -vx;
-            x = Math.min(Math.max(x, 7), board.width - 7);
-        }
-        if (y < 7 || y > board.height - 7) {
-            vy = -vy;
-            y = Math.min(Math.max(y, 7), board.height - 7);
-        }
-        // A ball only drops once it reaches the cup at a slow enough speed.
-        if (Math.hypot(x - CUP.x, y - CUP.y) < CUP.radius &&
-            Math.hypot(vx, vy) < 4) {
-            x = CUP.x;
-            y = CUP.y;
-            vx = 0;
-            vy = 0;
-            inHole = true;
-            break;
-        }
-    }
+board.addEventListener("pointerup", () => {
+    if (!aim) return;
+    const shot = aimToShot(aim);
+    aim = null;
+    if (shot.power < MIN_POWER || !canShoot()) { draw(); return; }
+    shoot(shot.angle, shot.power);
+});
+
+board.addEventListener("pointercancel", () => { aim = null; draw(); });
+
+function shoot(angleDeg, power) {
+    const start = ballPosition(room.users[username]);
+    const launch = launchVelocity(angleDeg, power);
+    const result = simulateShot(start, launch, hole());
+
+    myShotPending = true;
+    // velocity_x / velocity_y carry the START velocity, so every browser can
+    // replay the same path. The position is where the ball stops.
+    socket.send(SEND.BALL_UPDATE, {
+        position_x: result.final.x,
+        position_y: result.final.y,
+        velocity_x: launch.vx,
+        velocity_y: launch.vy,
+        in_hole:    result.inHole,
+    });
+    draw();
+}
+
+function canShoot() {
+    const me = room && room.users[username];
+    return inGame && !courseFinished && !holePaused && !myShotPending &&
+        me && !me.in_hole && !moving[username];
+}
+
+// Drag vector -> angle (math convention) and power (0-100).
+// Pull back like a slingshot: the ball goes the OPPOSITE way to the drag.
+function aimToShot({ start, current }) {
+    const dx = start.x - current.x;
+    const dy = start.y - current.y;
+    const length = Math.sqrt(dx * dx + dy * dy);
+    const power = Math.min(length / MAX_DRAG_PX, 1) * 100;
+    // atan2 with -dy because the canvas y axis points down: 90° = up.
+    let angle = Math.atan2(-dy, dx) * 180 / Math.PI;
+    if (angle < 0) angle += 360;
+    return { angle, power };
+}
+
+// Mouse position (CSS pixels) -> canvas pixels; the canvas may be scaled.
+function toCanvas(e) {
+    const r = board.getBoundingClientRect();
     return {
-        position_x: x,
-        position_y: y,
-        velocity_x: vx,
-        velocity_y: vy,
-        in_hole: inHole,
+        x: (e.clientX - r.left) * (board.width / r.width),
+        y: (e.clientY - r.top) * (board.height / r.height),
     };
 }
 
-function sendBallUpdate(shot) {
-    if (turnPlayer !== username) {
-        showGameStatus(`It's ${turnPlayer}'s turn.`, true);
+// ---------- replaying shots ----------
+
+function hole() {
+    return holes[currentHole - 1];
+}
+
+// Where a player's ball sits. The server starts every ball at (0, 0), so a
+// ball that hasn't been hit on this hole yet is on the tee.
+function ballPosition(user) {
+    if (!user || user.current_map_strokes === 0) return { ...hole().tee };
+    return { x: user.next_position_x, y: user.next_position_y };
+}
+
+// Players whose total strokes went up between two room snapshots.
+function shooters(before, after) {
+    return Object.keys(after.users).filter(name =>
+        before.users[name] &&
+        after.users[name].total_strokes > before.users[name].total_strokes
+    );
+}
+
+// Rebuild a shot's path from where the ball was and its start velocity.
+function replayShot(userBefore, userAfter) {
+    const start = ballPosition(userBefore);
+    const sim = simulateShot(
+        start, { vx: userAfter.velocity_x, vy: userAfter.velocity_y }, hole());
+    // The server's position is the official one: always end the path there.
+    sim.path.push({ x: userAfter.next_position_x, y: userAfter.next_position_y });
+    return sim.path;
+}
+
+// Fallback path for the final shot of a hole: ease into the cup.
+function straightPath(from, to) {
+    const frames = 40, path = [];
+    for (let i = 0; i <= frames; i++) {
+        const t = 1 - (1 - i / frames) ** 2;  // fast, then slowing down
+        path.push({ x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t });
+    }
+    return path;
+}
+
+// ---------- animation ----------
+
+// Several balls can move at once now that play is async, so one loop
+// animates every moving ball, one path point per frame.
+function startAnimation(name, path, onDone) {
+    if (name === username) myShotPending = false;
+    moving[name] = { path, startTime: performance.now(), onDone };
+    if (animationFrame === undefined) animationFrame = requestAnimationFrame(tick);
+}
+
+function tick(time) {
+    Object.entries(moving).forEach(([name, m]) => {
+        if ((time - m.startTime) / FRAME_MS >= m.path.length - 1) {
+            delete moving[name];
+            if (m.onDone) m.onDone();
+        }
+    });
+    draw(time);
+    if (Object.keys(moving).length > 0) {
+        animationFrame = requestAnimationFrame(tick);
+    } else {
+        animationFrame = undefined;
+        stillCallbacks.splice(0).forEach(cb => cb());
+        renderGame(); // re-enable shooting, update the hint
+    }
+}
+
+// Run `cb` once no ball is moving.
+const stillCallbacks = [];
+function whenStill(cb) {
+    if (Object.keys(moving).length === 0) cb();
+    else stillCallbacks.push(cb);
+}
+
+// ---------- UC6 / UC7 ----------
+
+function nextHoleOrFinish() {
+    if (courseFinished) return;
+    holePaused = false;
+    frozenRoom = null;
+    nextHoleRequested = false;
+    if (currentHole >= holes.length) {
+        finishCourse();
         return;
     }
-    socket.send(SEND.BALL_UPDATE, {
-        position_x: shot.position_x,
-        position_y: shot.position_y,
-        velocity_x: shot.velocity_x,
-        velocity_y: shot.velocity_y,
-        in_hole: shot.in_hole,
+    currentHole += 1;
+    showGameStatus("");
+    renderGame();
+    draw();
+}
+
+// UC7: rank everyone by total strokes (fewest wins). Players who tie share a
+// place (1, 1, 3), and the list shows everyone in the top 3 places.
+function finishCourse() {
+    courseFinished = true;
+    const ranked = Object.entries(room.users)
+        .map(([name, user]) => ({ name, total: user.total_strokes }))
+        .sort((a, b) => a.total - b.total || a.name.localeCompare(b.name));
+    ranked.forEach(p => {
+        p.place = 1 + ranked.filter(o => o.total < p.total).length;
     });
+
+    const winners = ranked.filter(p => p.place === 1).map(p => p.name);
+    const names = new Intl.ListFormat("en").format(winners);
+    winnerLabel.textContent = winners.length === 1 ? `Winner: ${names}` : `Tie: ${names}`;
+
+    podiumEl.innerHTML = "";
+    ranked.filter(p => p.place <= 3).forEach(p => {
+        const li = document.createElement("li");
+        const you = p.name === username ? " (you)" : "";
+        li.textContent = `${ordinal(p.place)}: ${p.name}${you}, ${p.total} strokes`;
+        podiumEl.appendChild(li);
+    });
+
+    board.hidden = true;
+    shotHint.hidden = true;
+    results.hidden = false;
+    gameLeaveBtn.textContent = "Main Menu";
+    showGameStatus("");
+    renderGame();
 }
 
-// turn order 
-
-// The backend doesn't track turns yet, so every browser works the turn out
-// the same way from the same server message: players in name order, skipping
-// anyone whose ball is already in the hole (UC5 special requirement).
-function nextTurn(roomData, after) {
-    const names = Object.keys(roomData.users).sort();
-    const stillPlaying = names.filter(n => !roomData.users[n].in_hole);
-    if (stillPlaying.length === 0) return null;
-
-    const start = after === null ? -1 : names.indexOf(after);
-    for (let i = 1; i <= names.length; i++) {
-        const candidate = names[(start + i) % names.length];
-        if (stillPlaying.includes(candidate)) return candidate;
-    }
-    return stillPlaying[0];
+function ordinal(n) {
+    return n + ({ 1: "st", 2: "nd", 3: "rd" }[n] || "th");
 }
 
-// drawing -
+// ---------- drawing ----------
 
 function renderGame() {
-    turnLabel.textContent = courseFinished
-        ? "Course complete"
-        : turnPlayer === username ? `${turnPlayer} (your turn)` : (turnPlayer ?? "-");
-    holeLabel.textContent = Math.min(currentHole, TOTAL_HOLES);
+    const shownHoles = courseFinished ? holes.length : currentHole;
+    holeLabel.textContent = `${shownHoles} of ${holes.length}`;
 
+    const users = Object.values(room.users);
+    const holed = users.filter(u => u.in_hole).length;
+    holedLabel.textContent = holePaused ? `${users.length} / ${users.length}` : `${holed} / ${users.length}`;
+
+    // Header: Player | Hole 1 ... | Total
     scoreHead.innerHTML = "";
     const headers = ["Player"];
-    const shownHoles = courseFinished ? TOTAL_HOLES : currentHole;
     for (let h = 1; h <= shownHoles; h++) headers.push(`Hole ${h}`);
     headers.push("Total");
     headers.forEach(text => {
@@ -281,16 +400,12 @@ function renderGame() {
         scoreHead.appendChild(th);
     });
 
-    // Finished holes come from holeScores; during play, append the current
-    // hole's live stroke count. After completion, only finalized holes remain.
+    // Finished holes come from holeScores; during play, add the live count.
     scoreBody.innerHTML = "";
     Object.keys(room.users).sort().forEach(name => {
         const user = room.users[name];
-        const cells = [
-            name === username ? `${name} (you)` : name,
-            ...(holeScores[name] || []),
-        ];
-        if (!courseFinished) cells.push(user.current_map_strokes);
+        const cells = [name === username ? `${name} (you)` : name, ...(holeScores[name] || [])];
+        if (!courseFinished && !holePaused) cells.push(user.current_map_strokes);
 
         const tr = document.createElement("tr");
         cells.forEach(value => {
@@ -302,30 +417,121 @@ function renderGame() {
         total.className = "total-score";
         total.textContent = user.total_strokes;
         tr.appendChild(total);
-
         scoreBody.appendChild(tr);
     });
 
-    updateButtons();
+    // Tell the player what they can do right now.
+    const me = room.users[username];
+
+    // UC6: the host gets the Next Hole button once the hole is done and the
+    // last shot has stopped rolling. The final hole has no button (UC7).
+    const lastHole = currentHole >= holes.length;
+    const holeDone = holePaused && !courseFinished && !lastHole;
+    const stopped = Object.keys(moving).length === 0;
+    nextHoleBtn.hidden = !(isHost && holeDone);
+    nextHoleBtn.disabled = !stopped || nextHoleRequested;
+
+    if (holeDone && stopped) {
+        shotHint.textContent = isHost
+            ? "Everyone is in. Click Next Hole when you're ready."
+            : "Everyone is in. Waiting for the host to start the next hole.";
+    } else if (courseFinished || holePaused) shotHint.textContent = "";
+    else if (me && me.in_hole) shotHint.textContent = "Your ball is in! Waiting for the other players.";
+    else if (myShotPending || moving[username]) shotHint.textContent = "";
+    else shotHint.textContent = "Drag back anywhere on the course and let go to shoot.";
 }
 
-function drawCourse(movingPlayer, point) {
-    // Redraw the full course and every stationary ball on each animation
-    // frame, then draw the moving ball at its interpolated point.
-    ctx.fillStyle = "#245c37";
-    ctx.fillRect(0, 0, board.width, board.height);
-    drawCircle(CUP.x, CUP.y, CUP.radius, "#102418");
+function draw(time = performance.now()) {
+    const h = hole();
+    if (!h) return;
+    const shown = holePaused && frozenRoom ? frozenRoom : room;
 
-    Object.entries(room.users).forEach(([name, user]) => {
-        if (name === movingPlayer || user.in_hole) return;
-        drawCircle(
-            user.next_position_x ?? DEFAULT_START.x,
-            user.next_position_y ?? DEFAULT_START.y,
-            7,
-            name === username ? "#ffffff" : "#ffd166"
-        );
+    // 1. The hole: Connor's picture, which already shows the fairway, walls
+    //    and cup. If it can't load, draw a plain board with the cup instead.
+    const img = holeImages[h.image];
+    const pictureReady = img && img.complete && img.naturalWidth > 0;
+    if (pictureReady) {
+        ctx.drawImage(img, 0, 0, board.width, board.height);
+    } else {
+        ctx.fillStyle = "#245c37";
+        ctx.fillRect(0, 0, board.width, board.height);
+        drawCircle(h.cup.x, h.cup.y, h.cup.radius, "#102418");
+    }
+    if (SHOW_FAIRWAY || !pictureReady) drawOffFairway(h);
+
+    // 2. Balls that are standing still.
+    Object.entries(shown.users).forEach(([name, user]) => {
+        if (moving[name] || user.in_hole) return;
+        drawBall(name, ballPosition(user));
     });
-    if (point) drawCircle(point.x, point.y, 7, "#ffffff");
+
+    // 3. Balls that are moving: the point for this frame of their path.
+    Object.entries(moving).forEach(([name, m]) => {
+        const i = Math.min(Math.floor((time - m.startTime) / FRAME_MS), m.path.length - 1);
+        drawBall(name, m.path[i]);
+    });
+
+    // 4. The aiming arrow while dragging.
+    if (aim) drawAim(ballPosition(room.users[username]), aimToShot(aim));
+}
+
+function drawBall(name, p) {
+    const mine = name === username;
+    drawCircle(p.x, p.y, BALL_RADIUS, mine ? "#ffffff" : "#ffd166");
+    if (mine) {
+        ctx.strokeStyle = "#000";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, BALL_RADIUS, 0, Math.PI * 2);
+        ctx.stroke();
+    }
+    ctx.fillStyle = "#fff";
+    ctx.font = "11px Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(mine ? "you" : name, p.x, p.y - BALL_RADIUS - 4);
+}
+
+// Arrow from the ball in the shot direction; longer = more power.
+function drawAim(from, { angle, power }) {
+    const a = angle * Math.PI / 180;
+    const length = 20 + power * 1.2;
+    const to = { x: from.x + Math.cos(a) * length, y: from.y - Math.sin(a) * length };
+    const color = power < MIN_POWER ? "#bbbbbb" : "#ffeb3b";
+
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+
+    // Arrowhead
+    const head = 10;
+    ctx.beginPath();
+    ctx.moveTo(to.x, to.y);
+    ctx.lineTo(to.x - head * Math.cos(a - 0.4), to.y + head * Math.sin(a - 0.4));
+    ctx.lineTo(to.x - head * Math.cos(a + 0.4), to.y + head * Math.sin(a + 0.4));
+    ctx.closePath();
+    ctx.fill();
+
+    // Angle and power as numbers, next to the arrow
+    ctx.font = "bold 13px Arial";
+    ctx.textAlign = "left";
+    ctx.fillText(`${Math.round(angle) % 360}°  ${Math.round(power)}%`, to.x + 8, to.y - 8);
+}
+
+// Tint every cell of the board that is off the fairway (for checking the
+// fairway map against the picture, or as the walls when there's no picture).
+function drawOffFairway(h) {
+    ctx.fillStyle = "rgba(255, 0, 255, 0.35)";
+    for (let row = 0; row < MASK_ROWS; row++) {
+        for (let col = 0; col < MASK_COLS; col++) {
+            if (h.fairway[row * MASK_COLS + col] === 0) {
+                ctx.fillRect(col * MASK_CELL, row * MASK_CELL, MASK_CELL, MASK_CELL);
+            }
+        }
+    }
 }
 
 function drawCircle(x, y, radius, color) {
@@ -335,104 +541,12 @@ function drawCircle(x, y, radius, color) {
     ctx.fill();
 }
 
-function finishDrawing() {
-    // Restore the settled course after a shot; a pending final result is
-    // displayed only after the moving ball has reached the end of its path.
-    drawCourse();
-    if (pendingFinish) finishCourse();
-}
-
-function updateButtons() {
-    // Only the active player can shoot, and no new shot can start during the
-    // animation or after the course has ended.
-    hitButton.disabled =
-        courseFinished || animationFrame !== undefined || turnPlayer !== username;
-}
-
-function finishCourse() {
-    if (courseFinished) return;
-    courseFinished = true;
-    pendingFinish = false;
-    if (animationFrame !== undefined) {
-        cancelAnimationFrame(animationFrame);
-        animationFrame = undefined;
-    }
-
-    // GAME_ENDED can arrive without a final NEXT_MAP event. In that case,
-    // preserve the last hole's strokes from the final room snapshot.
-    Object.keys(room.users).forEach(name => {
-        const scores = (holeScores[name] ||= []);
-        if (scores.length < TOTAL_HOLES) {
-            scores.push(room.users[name].current_map_strokes);
-        }
-    });
-
-    const totals = Object.entries(room.users).map(([name, user]) =>
-        [name, user.total_strokes]
-    );
-    const best = Math.min(...totals.map(([, total]) => total));
-    // Prefer the server's winners list; calculate from total_strokes when a
-    // locally detected course end does not include that list.
-    const winners = Array.isArray(room.winners) && room.winners.length
-        ? room.winners
-        : totals.filter(([, total]) => total === best).map(([name]) => name);
-    const formattedWinners = new Intl.ListFormat("en").format(winners);
-    winnerLabel.textContent = winners.length === 1
-        ? `Winner: ${formattedWinners}`
-        : `Tie: ${formattedWinners}`;
-
-    board.hidden = true;
-    shotForm.hidden = true;
-    results.hidden = false;
-    gameLeaveBtn.textContent = "Main Menu";
-    showGameStatus("");
-    renderGame();
-}
-
-// Animate the ball along the path calculated by the server.
-function animateShot({ player, path }) {
-    if (!Array.isArray(path) || path.length === 0) {
-        showGameStatus("Received an invalid shot path.", true);
-        finishDrawing();
-        return;
-    }
-
-    if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
-
-    // Scale animation time with path length while keeping a short minimum and
-    // a cap so unusually long paths don't make a turn feel unresponsive.
-    const start = performance.now();
-    const duration = Math.min(1400, Math.max(180, path.length * 23));
-
-    function step(time) {
-        const progress = Math.max(0, (time - start) / duration);
-
-        // When the ball stops, finish drawing and update the buttons.
-        if (progress >= 1) {
-            animationFrame = undefined;
-            finishDrawing();
-            updateButtons();
-            return;
-        }
-
-        // Find the two closest points and draw the ball between them.
-        // Map elapsed-time progress onto adjacent path points, then linearly
-        // interpolate between them to keep the ball motion smooth.
-        const index = progress * (path.length - 1);
-        const first = path[Math.floor(index)];
-        const next = path[Math.ceil(index)];
-        const fraction = index % 1;
-
-        drawCourse(player, {
-            x: first.x + (next.x - first.x) * fraction,
-            y: first.y + (next.y - first.y) * fraction,
-        });
-
-        animationFrame = requestAnimationFrame(step);
-    }
-
-    animationFrame = requestAnimationFrame(step);
-    updateButtons();
+function loadImage(src) {
+    if (!src || holeImages[src]) return;
+    const img = new Image();
+    img.onload = () => inGame && draw();
+    img.src = src;
+    holeImages[src] = img;
 }
 
 function showGameStatus(text, isError = false) {
