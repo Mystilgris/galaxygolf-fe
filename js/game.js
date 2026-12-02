@@ -96,7 +96,10 @@ socket.on(RECEIVE.BALL_MOVED, data => {
 // UC6: the last ball went in. The server has ALREADY reset everyone to the
 // next hole, so animate that last shot on the old board, pause, then move on.
 socket.on(RECEIVE.NEXT_MAP, data => {
-    if (!inGame || courseFinished) return;
+    // Ignore a repeat while already paused: two last putts landing at the
+    // same moment can make the server send "map.next" twice, which would
+    // save the hole's score twice.
+    if (!inGame || courseFinished || holePaused) return;
     const before = room;
     room = data;
 
@@ -297,27 +300,60 @@ function straightPath(from, to) {
 
 // Several balls can move at once now that play is async, so one loop
 // animates every moving ball, one path point per frame.
+//
+// The animation is only for looks: the game must never WAIT on it. Each ball
+// also has a timer that marks it finished when its path should be over,
+// because browsers pause requestAnimationFrame in a tab that isn't showing
+// (two players in two tabs of one window!). Without the timer, the hidden
+// tab's balls stayed "moving" forever: that player couldn't shoot, and
+// Next Hole never moved them on.
 function startAnimation(name, path, onDone) {
     if (name === username) myShotPending = false;
-    moving[name] = { path, startTime: performance.now(), onDone };
+    if (moving[name]) clearTimeout(moving[name].timer);   // a newer shot replaces it
+    const m = { path, startTime: performance.now(), onDone };
+    m.timer = setTimeout(() => finishMove(name, m), (path.length - 1) * FRAME_MS + 50);
+    moving[name] = m;
     if (animationFrame === undefined) animationFrame = requestAnimationFrame(tick);
+}
+
+// A ball has stopped. Once NO ball is moving, run whatever was waiting
+// (UC6 Next Hole, UC7 results) and let the player shoot again.
+function finishMove(name, m) {
+    if (moving[name] !== m) return;      // already finished, or replaced
+    clearTimeout(m.timer);
+    delete moving[name];
+    if (m.onDone) m.onDone();
+    if (Object.keys(moving).length === 0) {
+        stillCallbacks.splice(0).forEach(cb => cb());
+        renderGame();   // re-enable shooting, update the hint
+        draw();
+    }
 }
 
 function tick(time) {
     Object.entries(moving).forEach(([name, m]) => {
-        if ((time - m.startTime) / FRAME_MS >= m.path.length - 1) {
-            delete moving[name];
-            if (m.onDone) m.onDone();
-        }
+        if (frameIndex(m, time) >= m.path.length - 1) finishMove(name, m);
     });
-    draw(time);
-    if (Object.keys(moving).length > 0) {
-        animationFrame = requestAnimationFrame(tick);
-    } else {
-        animationFrame = undefined;
-        stillCallbacks.splice(0).forEach(cb => cb());
-        renderGame(); // re-enable shooting, update the hint
+    try {
+        draw(time);
+    } catch (err) {
+        // A drawing error must never stop the loop (that froze the game).
+        console.error(err);
     }
+    animationFrame = Object.keys(moving).length > 0
+        ? requestAnimationFrame(tick)
+        : undefined;
+}
+
+// Which point of a moving ball's path to show at `time`.
+// Clamped to the path on BOTH ends. requestAnimationFrame passes the time the
+// frame STARTED, which can be a little earlier than the performance.now()
+// recorded when the shot arrived. Unclamped, that gave index -1, path[-1] is
+// undefined, drawing it threw an error, and the animation loop died: the ball
+// vanished and its player could never shoot again (Sprint III test bug).
+function frameIndex(m, time) {
+    const i = Math.floor((time - m.startTime) / FRAME_MS);
+    return Math.max(0, Math.min(i, m.path.length - 1));
 }
 
 // Run `cb` once no ball is moving.
@@ -467,8 +503,7 @@ function draw(time = performance.now()) {
 
     // 3. Balls that are moving: the point for this frame of their path.
     Object.entries(moving).forEach(([name, m]) => {
-        const i = Math.min(Math.floor((time - m.startTime) / FRAME_MS), m.path.length - 1);
-        drawBall(name, m.path[i]);
+        drawBall(name, m.path[frameIndex(m, time)]);
     });
 
     // 4. The aiming arrow while dragging.
